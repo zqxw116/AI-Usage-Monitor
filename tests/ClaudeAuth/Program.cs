@@ -26,6 +26,7 @@ internal static class Program
         {
             CheckDesktopPriority(root);
             CheckDesktopPlansAsync(root).GetAwaiter().GetResult();
+            CheckAccounts(Path.Combine(root, "accounts"));
             ClaudeConnectionChecks.Run(Path.Combine(root, "legacy"), Check);
             string key = "acct:" + Account + "|9d1c250a-e61b-44d9-88ed-5944d1962f5e:" + Organization + ":https://api.anthropic.com:";
             var entries = new Dictionary<string, object?>
@@ -217,6 +218,161 @@ internal static class Program
             source.TickAsync(true).GetAwaiter().GetResult();
             Check(!source.Failed && ScheduledAfter(source, 60), "Claude 웹 세션 성공 후에는 60초 간격으로 자동 조회");
         }
+    }
+
+    private sealed class TokenHandler : HttpMessageHandler
+    {
+        public readonly Dictionary<string, HttpStatusCode> Status = new();
+        public readonly Dictionary<string, int> Calls = new();
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
+        {
+            string token = request.Headers.Authorization?.Parameter ?? "";
+            // Accounts tick concurrently; Dictionary is not thread-safe.
+            lock (Calls) Calls[token] = Calls.GetValueOrDefault(token) + 1;
+            var response = new HttpResponseMessage(Status.GetValueOrDefault(token, HttpStatusCode.OK));
+            if (response.StatusCode == HttpStatusCode.OK)
+                response.Content = new StringContent("{\"five_hour\":{\"utilization\":" + (token == "synthetic-code-b" ? 40 : 20) + ",\"resets_at\":null}}");
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(600));
+            return Task.FromResult(response);
+        }
+    }
+
+    private static void WriteGlobalConfig(string file, string? organizationName, string? displayName, string? accountUuid, string? organizationUuid, bool padding = false)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        var root = new Dictionary<string, object?>
+        {
+            // Unrelated fields that reuse the same names must not be picked up.
+            ["projects"] = new Dictionary<string, object> { ["C:/synthetic"] = new { organizationName = "Wrong Nested", displayName = "Wrong Nested", history = padding ? Enumerable.Range(0, 20000).Select(i => "entry " + i).ToArray() : Array.Empty<string>() } }
+        };
+        if (organizationName is not null || displayName is not null || accountUuid is not null || organizationUuid is not null)
+            root["oauthAccount"] = new { accountUuid, emailAddress = "synthetic.user@example.invalid", organizationUuid, organizationName, displayName, extra = new { nested = true } };
+        File.WriteAllText(file, JsonSerializer.Serialize(root));
+    }
+
+    private static void CheckAccounts(string root)
+    {
+        // Discovery: 0 / 1 / 2 folders and CLAUDE_CONFIG_DIR duplicates.
+        string home = Path.Combine(root, "home");
+        string team = Path.Combine(home, ".claude"), personal = Path.Combine(home, ".claude-sky"), work = Path.Combine(root, "work-profile");
+        Directory.CreateDirectory(home);
+        var found = ClaudeAccounts.Discover(home, null);
+        Check(found.Count == 1 && ClaudeAccounts.SamePath(found[0].Directory, team), "로그인 폴더가 없으면 기존 기본 폴더(~/.claude) 하나로 로그인 필요 표시");
+        found = ClaudeAccounts.Discover(home, work);
+        Check(found.Count == 1 && ClaudeAccounts.SamePath(found[0].Directory, work), "로그인 폴더가 없으면 CLAUDE_CONFIG_DIR 기본값 유지");
+        Directory.CreateDirectory(personal);
+        File.WriteAllText(Path.Combine(personal, ".credentials.json"), "{\"claudeAiOauth\":{\"accessToken\":\"synthetic-code-b\"}}");
+        found = ClaudeAccounts.Discover(home, null);
+        Check(found.Count == 1 && found[0].Key == "personal", "로그인 폴더가 하나면 그 폴더 하나만 사용");
+        Directory.CreateDirectory(team);
+        File.WriteAllText(Path.Combine(team, ".credentials.json"), "{\"claudeAiOauth\":{\"accessToken\":\"synthetic-code-a\"}}");
+        found = ClaudeAccounts.Discover(home, null);
+        Check(found.Select(account => account.Key).SequenceEqual(new[] { "team", "personal" }) &&
+            found[0].ConfigFile == Path.Combine(home, ".claude.json") && found[1].ConfigFile == Path.Combine(personal, ".claude.json"),
+            "두 폴더 발견 순서와 계정 설정 파일 위치(~/.claude → ~/.claude.json, 그 외 → 폴더/.claude.json)");
+        Check(ClaudeAccounts.Discover(home, personal.ToUpperInvariant() + "\\").Count == 2 && ClaudeAccounts.Discover(home, team + "/").Count == 2,
+            "CLAUDE_CONFIG_DIR가 기존 폴더와 같으면(대소문자·끝 구분자 무시) 중복 추가하지 않음");
+        Check(ClaudeAccounts.Discover(home, work).Count == 2, "로그인하지 않은 CLAUDE_CONFIG_DIR 폴더는 추가하지 않음");
+        Directory.CreateDirectory(work);
+        File.WriteAllText(Path.Combine(work, ".credentials.json"), "{\"claudeAiOauth\":{\"accessToken\":\"synthetic-code-c\"}}");
+        found = ClaudeAccounts.Discover(home, work);
+        Check(found.Count == 3 && found[2].FallbackLabel == "work-profile" && found[2].Key.StartsWith("dir:") &&
+            found[2].ConfigFile == Path.Combine(work, ".claude.json"), "다른 CLAUDE_CONFIG_DIR 로그인 폴더는 폴더 이름 라벨로 추가");
+        File.Delete(Path.Combine(work, ".credentials.json"));
+
+        // Labels: organization, display name, folder fallback, e-mail shapes and shared accounts.
+        var labels = new List<string>();
+        string L(ClaudeAccountInfo? info, string fallback) { var label = ClaudeAccounts.Label(info, fallback); labels.Add(label); return label; }
+        Check(L(new("Synth Org", "Synth Person", null, null), "팀") == "Synth Org", "라벨은 조직명 우선");
+        Check(L(new(null, "Synth Person", null, null), "팀") == "Synth Person" && L(new("  ", "Synth Person", null, null), "팀") == "Synth Person", "조직명이 없으면 표시 이름 사용");
+        Check(L(ClaudeAccountInfo.Empty, "팀") == "팀" && L(null, "개인") == "개인" && L(null, "work-profile") == "work-profile", "계정 정보가 없으면 팀·개인·폴더 이름 라벨");
+        Check(L(new("synthetic.user@example.invalid's Organization", "Synth Person", null, null), "개인") == "Synth Person" &&
+            L(new("Synthetic User\u2019s Organization", "Synth Person", null, null), "개인") == "Synth Person" &&
+            L(new("synthetic.user@example.invalid", "Synth Person", null, null), "개인") == "Synth Person", "이메일 형태·개인 조직명은 표시 이름으로 대체");
+        Check(L(new("synthetic.user@example.invalid's Organization", null, null, null), "개인") == "개인" &&
+            L(new("synthetic.user@example.invalid's Organization", "synthetic.user@example.invalid", null, null), "개인") == "개인", "이메일 형태 조직명에 표시 이름이 없거나 이메일이면 폴더 라벨");
+        string longLabel = L(new("Synthetic Very Long Organization Name", null, null, null), "팀");
+        Check(longLabel.Length <= ClaudeAccounts.MaxLabelLength && longLabel.EndsWith('…'), "긴 조직명은 칸에 맞게 말줄임");
+        var pair = new[] { new ClaudeAccount(team, "팀", "team", ""), new ClaudeAccount(personal, "개인", "personal", "") };
+        var shared = ClaudeAccounts.Labels(pair, new ClaudeAccountInfo?[] { new("Synth Org", null, "same-account", "org-1"), new("Synth Org", null, "SAME-ACCOUNT", "org-1") });
+        labels.AddRange(shared);
+        Check(shared.SequenceEqual(new[] { "Synth Org (팀)", "Synth Org (개인)" }), "같은 계정이 두 폴더에 있으면 폴더 라벨을 덧붙여 구분");
+        Check(labels.All(label => !label.Contains('@')), "어떤 경우에도 라벨에 이메일(@) 미포함");
+
+        // Streaming read of a large global config; nested look-alike fields are ignored.
+        string teamConfig = Path.Combine(home, ".claude.json"), personalConfig = Path.Combine(personal, ".claude.json");
+        WriteGlobalConfig(teamConfig, "Synth Team", "Team Person", "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000f1", padding: true);
+        WriteGlobalConfig(personalConfig, "synthetic.user@example.invalid's Organization", "Sky", "00000000-0000-4000-8000-0000000000a2", "00000000-0000-4000-8000-0000000000f2");
+        var info = ClaudeAccounts.ReadInfo(teamConfig);
+        Check(info?.OrganizationName == "Synth Team" && info.DisplayName == "Team Person" && new FileInfo(teamConfig).Length > 200_000, "큰 전역 설정에서 oauthAccount 필드만 읽음");
+        Check(ClaudeAccounts.ReadInfo(Path.Combine(root, "missing.json")) is null, "설정 파일이 없으면 읽기 실패로 처리해 마지막 값 유지");
+        using (var locked = new FileStream(teamConfig, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            Check(ClaudeAccounts.ReadInfo(teamConfig)?.OrganizationName == "Synth Team", "Claude Code가 설정 파일을 쓰기용으로 열어도 읽기 허용");
+
+        // Live label updates through the watcher, keeping the last good label on partial writes.
+        var desktop = new ClaudeDesktopCredential { Bearer = "synthetic-desktop", Organization = "00000000-0000-4000-8000-0000000000F1" };
+        ClaudeDesktopCredential? current = desktop;
+        var handler = new TokenHandler();
+        using var client = new HttpClient(handler);
+        var (sources, set) = ClaudeAccounts.CreateSources(ClaudeAccounts.Discover(home, null), () => current, client,
+            (_, _) => Task.CompletedTask, debounce: TimeSpan.Zero);
+        try
+        {
+            using var accountSet = set;
+            Check(sources.Length == 2 && sources[0].DisplayName == "Claude · Synth Team" && sources[1].DisplayName == "Claude · Sky", "계정별 소스 생성과 라벨 적용");
+            int changed = 0;
+            sources[0].Changed += () => changed++;
+            void Settle() { SpinWait.SpinUntil(() => set!.Dirty, 5000); set!.RefreshIfDirtyAsync().GetAwaiter().GetResult(); }
+            File.WriteAllText(teamConfig, "{\"oauthAccount\":{\"organizationName\":\"Half");
+            Settle();
+            Check(sources[0].AccountLabel == "Synth Team", "쓰는 중인 불완전한 설정 파일은 마지막 라벨 유지");
+            WriteGlobalConfig(teamConfig, "Switched Org", null, "00000000-0000-4000-8000-0000000000a3", "00000000-0000-4000-8000-0000000000f1");
+            Settle();
+            Check(sources[0].AccountLabel == "Switched Org" && changed > 0, "다른 계정으로 로그인하면 설정 파일 변경 감지 후 라벨과 화면 갱신 알림");
+            WriteGlobalConfig(teamConfig, null, null, null, null);
+            Settle();
+            Check(sources[0].AccountLabel == "팀", "로그아웃(계정 정보 제거)되면 폴더 라벨로 표시");
+            WriteGlobalConfig(teamConfig, "Synth Team", "Team Person", "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000f1");
+            Settle();
+
+            // Desktop credential: only the account whose organization matches uses it.
+            Task.WhenAll(sources.Select(source => source.TickAsync(true))).GetAwaiter().GetResult();
+            Check(sources[0].Status.EndsWith("앱") && sources[1].Status.EndsWith("Code") && handler.Calls.GetValueOrDefault("synthetic-desktop") >= 1 &&
+                handler.Calls.GetValueOrDefault("synthetic-code-b") == 1 && handler.Calls.GetValueOrDefault("synthetic-code-a") == 0,
+                "데스크톱 앱 인증은 조직이 일치하는 계정 하나에만 사용");
+            current = new ClaudeDesktopCredential { Bearer = "synthetic-desktop", Organization = "00000000-0000-4000-8000-0000000000ff" };
+            handler.Calls.Clear();
+            Task.WhenAll(sources.Select(source => source.TickAsync(true))).GetAwaiter().GetResult();
+            Check(sources.All(source => source.Status.EndsWith("Code")) && handler.Calls.GetValueOrDefault("synthetic-desktop") == 0,
+                "데스크톱 조직과 일치하는 계정이 없으면 모든 계정이 각자의 Code 인증 사용");
+            current = new ClaudeDesktopCredential { Bearer = "synthetic-desktop" };
+            handler.Calls.Clear();
+            Task.WhenAll(sources.Select(source => source.TickAsync(true))).GetAwaiter().GetResult();
+            Check(sources.All(source => source.Status.EndsWith("Code")) && handler.Calls.GetValueOrDefault("synthetic-desktop") == 0,
+                "데스크톱 조직 정보가 없으면 어느 계정에도 붙이지 않음");
+            var infos = new ClaudeAccountInfo?[] { new(null, null, null, "org-1"), new(null, null, null, "ORG-1") };
+            Check(!ClaudeAccounts.DesktopBelongsTo(0, infos, "org-1") && !ClaudeAccounts.DesktopBelongsTo(1, infos, "org-1"), "두 계정이 같은 조직이면 데스크톱 인증 미사용");        }
+        finally { foreach (var source in sources) source.Dispose(); }
+
+        // Independence: one account failing or rate limited never blocks the other one.
+        var (pairSources, pairSet) = ClaudeAccounts.CreateSources(ClaudeAccounts.Discover(home, null), () => throw new InvalidOperationException("synthetic desktop failure"),
+            client, (_, _) => Task.CompletedTask);
+        try
+        {
+            using var _ = pairSet;
+            handler.Status["synthetic-code-a"] = HttpStatusCode.Unauthorized;
+            Task.WhenAll(pairSources.Select(source => source.TickAsync(true))).GetAwaiter().GetResult();
+            Check(pairSources[0].Failed && pairSources[0].Data is null && !pairSources[1].Failed && pairSources[1].Data?.FiveHour?.Remaining == 60,
+                "한 계정 인증 실패·데스크톱 읽기 오류가 다른 계정 표시를 막지 않음");
+            handler.Status["synthetic-code-a"] = HttpStatusCode.TooManyRequests;
+            handler.Calls.Clear();
+            Task.WhenAll(pairSources.Select(source => source.TickAsync(true))).GetAwaiter().GetResult();
+            Task.WhenAll(pairSources.Select(source => source.TickAsync(true))).GetAwaiter().GetResult();
+            Check(pairSources[0].Status.Contains("조회 제한") && handler.Calls.GetValueOrDefault("synthetic-code-a") == 1 &&
+                handler.Calls.GetValueOrDefault("synthetic-code-b") == 2 && !pairSources[1].Failed, "한 계정의 조회 제한 대기는 다른 계정 갱신에 영향 없음");
+        }
+        finally { foreach (var source in pairSources) source.Dispose(); }
     }
 
     private static bool ScheduledAfter(UsageSource source, int seconds)

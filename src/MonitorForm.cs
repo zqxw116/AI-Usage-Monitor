@@ -46,15 +46,16 @@ internal sealed partial class MonitorForm : Form
     private NotifyIcon? trayIcon;
     private ContextMenuStrip? trayMenu;
     private readonly Stopwatch orangeClock = new();
-    private readonly long[] refreshStarts = [-1, -1, -1];
-    private readonly bool[] refreshObserved = new bool[3];
+    private readonly long[] refreshStarts;
+    private readonly bool[] refreshObserved;
     private bool interactiveMove;
     private readonly bool liveAnimation;
     private double orangeDistance, orangeTime;
-    private readonly (double Period, double Offset)[] iconMotion = Enumerable.Range(0, 3)
+    private readonly (double Period, double Offset)[] iconMotion = Enumerable.Range(0, 8)
         .Select(i => (3.4 + Random.Shared.NextDouble() * .6, i * .75 + Random.Shared.NextDouble() * .35)).ToArray();
     private double EffectTime => orangeTime;
     private readonly Font planFont = new("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font accountFont = new("맑은 고딕", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly ToolTip tooltip = new() { AutoPopDelay = 20000, InitialDelay = 300, ReshowDelay = 100 };
     // 픽셀 글꼴과 단일 배율로 모든 요소를 함께 확대·축소합니다.
     private readonly Font labelFont = new("맑은 고딕", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -116,14 +117,18 @@ internal sealed partial class MonitorForm : Form
     [DllImport("user32.dll")] internal static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 
     public MonitorForm(UsageSource codex, UsageSource claude, bool live = true, MonitorSettings? settings = null, UsageSource? gemini = null,
-        UpdateNotice? notice = null, string? noticeDirectory = null)
+        UpdateNotice? notice = null, string? noticeDirectory = null, IReadOnlyList<UsageSource>? additionalClaude = null)
     {
-        sources = gemini is null ? new[] { codex, claude } : new[] { codex, claude, gemini };
+        // Additional Claude accounts sit right after the first one: Codex, Claude accounts, then Gemini.
+        sources = new[] { codex, claude }.Concat(additionalClaude ?? Array.Empty<UsageSource>())
+            .Concat(gemini is null ? Array.Empty<UsageSource>() : new[] { gemini }).ToArray();
+        refreshStarts = Enumerable.Repeat(-1L, sources.Length).ToArray();
+        refreshObserved = new bool[sources.Length];
         this.settings = settings ?? (live ? MonitorSettings.Load() : new MonitorSettings());
         if (!Enum.IsDefined(this.settings.CharacterDisplay)) this.settings.CharacterDisplay = CharacterDisplay.Inside;
         this.noticeDirectory = noticeDirectory;
         updateNotice = notice ?? (live ? UpdateNoticeStore.LoadForCurrentVersion(AppUpdater.CurrentVersion, noticeDirectory) : null);
-        foreach (var source in sources) source.SetEnabled(this.settings.IsEnabled(source.Kind));
+        foreach (var source in sources) source.SetEnabled(this.settings.IsEnabled(source));
         liveAnimation = live;
         UpdateCodexWidth();
         Text = "AI 사용량 모니터";
@@ -222,7 +227,7 @@ internal sealed partial class MonitorForm : Form
         if (IsDisposed) return;
         foreach (var source in sources)
         {
-            int index = (int)source.Kind;
+            int index = SourceIndex(source);
             if (source.Refreshing && !refreshObserved[index]) refreshStarts[index] = Environment.TickCount64;
             refreshObserved[index] = source.Refreshing;
         }
@@ -475,7 +480,7 @@ internal sealed partial class MonitorForm : Form
         var serviceItems = new List<(UsageSource Source, ToolStripMenuItem Item)>();
         foreach (var source in sources)
         {
-            var item = new ToolStripMenuItem(source.Name + (source.Gemini ? " 활성화 · 실험적" : " 활성화")) { Checked = source.Enabled };
+            var item = new ToolStripMenuItem(ServiceMenuText(source)) { Checked = source.Enabled };
             item.Click += (_, _) => SetServiceEnabled(source, !source.Enabled);
             trayMenu.Items.Add(item);
             serviceItems.Add((source, item));
@@ -487,12 +492,24 @@ internal sealed partial class MonitorForm : Form
         trayMenu.Opening += (_, _) =>
         {
             pin.Checked = TopMost;
-            foreach (var service in serviceItems) service.Item.Checked = service.Source.Enabled;
+            foreach (var service in serviceItems)
+            {
+                service.Item.Checked = service.Source.Enabled;
+                service.Item.Text = ServiceMenuText(service.Source);
+            }
             for (int i = 0; i < characters.DropDownItems.Count; i++) ((ToolStripMenuItem)characters.DropDownItems[i]).Checked = selectedCharacter == i;
         };
+        trayServiceItems = serviceItems;
         trayIcon = new NotifyIcon { Icon = applicationIcon, Text = "AI 사용량 모니터", ContextMenuStrip = trayMenu, Visible = true };
         trayIcon.DoubleClick += (_, _) => RestoreFromTray();
     }
+
+    private List<(UsageSource Source, ToolStripMenuItem Item)>? trayServiceItems;
+    private static string ServiceMenuText(UsageSource source) => source.DisplayName + (source.Gemini ? " 활성화 · 실험적" : " 활성화");
+    /// <summary>Tray service toggle texts in menu order, refreshed the same way as when the menu opens.</summary>
+    internal string[] TrayServiceTexts => trayServiceItems?.Select(service => ServiceMenuText(service.Source)).ToArray() ?? Array.Empty<string>();
+    internal void ClickTrayService(int index) => trayServiceItems![index].Item.PerformClick();
+    private int SourceIndex(UsageSource source) => Array.IndexOf(sources, source);
 
     private bool updatingApp;
     private long nextUpdateCheck = long.MaxValue;
@@ -558,11 +575,16 @@ internal sealed partial class MonitorForm : Form
     internal void SetServiceEnabled(UsageSource source, bool enabled)
     {
         bool previous = source.Enabled;
-        settings.SetEnabled(source.Kind, enabled);
+        // Several Claude accounts are toggled per folder; a single account keeps using ClaudeEnabled.
+        string? accountKey = source.Claude ? source.AccountKey : null;
+        bool? previousAccount = accountKey is null ? null : settings.ClaudeAccountSetting(accountKey);
+        if (accountKey is null) settings.SetEnabled(source.Kind, enabled);
+        else settings.SetClaudeAccountEnabled(accountKey, enabled);
         try { if (liveAnimation) settings.Save(); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            settings.SetEnabled(source.Kind, previous);
+            if (accountKey is null) settings.SetEnabled(source.Kind, previous);
+            else settings.SetClaudeAccountEnabled(accountKey, previousAccount);
             MessageBox.Show(this, "활성화 설정을 저장하지 못했습니다. 저장 폴더 권한을 확인해 주세요.", "설정 저장 실패", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
@@ -837,7 +859,7 @@ internal sealed partial class MonitorForm : Form
     }
 
     private bool RefreshSpinActive(UsageSource source) => source.Refreshing ||
-        refreshStarts[(int)source.Kind] >= 0 && Environment.TickCount64 - refreshStarts[(int)source.Kind] < 800;
+        SourceIndex(source) is var index && index >= 0 && refreshStarts[index] >= 0 && Environment.TickCount64 - refreshStarts[index] < 800;
 
     internal static RectangleF ServiceIconBounds(Rectangle panel) => new(panel.X + 18, panel.Y + 3, 36, 27);
 
@@ -904,13 +926,13 @@ internal sealed partial class MonitorForm : Form
     {
         var saved = g.Save();
         g.InterpolationMode = InterpolationMode.Bilinear;
-        var motion = iconMotion[(int)source.Kind];
+        var motion = iconMotion[Math.Max(0, SourceIndex(source)) % iconMotion.Length];
         double cycle = (EffectTime + motion.Offset) / motion.Period;
         double t = Math.Min(1, (cycle - Math.Floor(cycle)) / .82);
         g.TranslateTransform(x + 36, y + 17);
         if (RefreshSpinActive(source))
         {
-            double elapsed = Math.Max(0, Environment.TickCount64 - refreshStarts[(int)source.Kind]);
+            double elapsed = Math.Max(0, Environment.TickCount64 - refreshStarts[SourceIndex(source)]);
             // Clockwise full turns have no scale change during a requested refresh.
             g.RotateTransform((float)(elapsed % 800 / 800 * 360));
             g.ScaleTransform(.76f, .76f);
@@ -925,9 +947,19 @@ internal sealed partial class MonitorForm : Form
         g.DrawImage(source.Gemini ? geminiLogo : source.Claude ? claudeLogo : gptLogo, new Rectangle(-13, -13, 26, 26));
         g.Restore(saved);
         string? plan = source.Data?.PlanLabel;
-        DrawBrand(g, name, accent, new RectangleF(x + 3, y + (plan is null ? 31 : 28), 66, 13),
-            EffectTime + motion.Offset, plan is not null);
-        if (plan is not null) DrawText(g, source.Gemini ? "CLI · " + plan : plan, planFont, TimeColor, new RectangleF(x + 2, y + 39, 68, 8), true);
+        string? account = source.AccountLabel;
+        bool secondLine = plan is not null || account is not null;
+        DrawBrand(g, name, accent, new RectangleF(x + 3, y + (secondLine ? 28 : 31), 66, 13),
+            EffectTime + motion.Offset, secondLine);
+        if (account is not null)
+        {
+            // Several Claude accounts: the account label goes under the brand, with the plan when it still fits.
+            var area = new RectangleF(x + 2, y + 39, 68, 8);
+            string text = plan is null ? account : account + " · " + plan;
+            if (plan is not null && g.MeasureString(text, accountFont, PointF.Empty, StringFormat.GenericTypographic).Width > area.Width) text = account;
+            DrawText(g, text, accountFont, TimeColor, area, true);
+        }
+        else if (plan is not null) DrawText(g, source.Gemini ? "CLI · " + plan : plan, planFont, TimeColor, new RectangleF(x + 2, y + 39, 68, 8), true);
         if (!source.Enabled || source.Connecting)
         {
             DrawText(g, source.Enabled ? "브라우저 로그인 대기 중" : "비활성 · 연결 관리에서 켜기", valueFont,
@@ -1143,7 +1175,7 @@ internal sealed partial class MonitorForm : Form
             foreach (var icon in characterIcons) icon.Dispose();
             foreach (var source in sources) source.Changed -= RefreshDisplay;
             applicationIcon.Dispose(); gptLogo.Dispose(); claudeLogo.Dispose(); geminiLogo.Dispose();
-            labelFont.Dispose(); valueFont.Dispose(); timeFont.Dispose(); brandFont.Dispose(); buttonFont.Dispose(); planFont.Dispose();
+            labelFont.Dispose(); valueFont.Dispose(); timeFont.Dispose(); brandFont.Dispose(); buttonFont.Dispose(); planFont.Dispose(); accountFont.Dispose();
             brandFormat.Dispose();
             ClearBrandGlyphs();
         }

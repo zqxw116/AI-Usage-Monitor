@@ -188,4 +188,131 @@ internal static class ServiceConnectionChecks
         }
         dialog.Close();
     }
+
+    private sealed class AccountHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
+        {
+            string? token = request.Headers.Authorization?.Parameter;
+            string At(double hours) => DateTimeOffset.UtcNow.AddHours(hours).ToString("o");
+            string body = token == "synthetic-team-token"
+                ? "{\"five_hour\":{\"utilization\":35,\"resets_at\":\"" + At(2.5) + "\"},\"seven_day\":{\"utilization\":62,\"resets_at\":\"" + At(51) + "\"},\"subscription_type\":\"team\"}"
+                : "{\"five_hour\":{\"utilization\":12,\"resets_at\":\"" + At(4.2) + "\"},\"seven_day\":{\"utilization\":48,\"resets_at\":\"" + At(99) + "\"},\"subscription_type\":\"max\"}";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+        }
+    }
+
+    private static void WriteAccount(string file, string organizationName, string displayName, string accountUuid, string organizationUuid) =>
+        File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(new
+        {
+            numStartups = 3,
+            projects = new { synthetic = new { allowedTools = Array.Empty<string>() } },
+            oauthAccount = new { accountUuid, emailAddress = "synthetic.user@example.invalid", organizationUuid, organizationName, displayName }
+        }));
+
+    /// <summary>Several Claude Code folders: panels, layout, per-account toggles and live labels, all on synthetic fixtures.</summary>
+    internal static void RunClaudeAccounts(string directory, Action<bool, string> assert)
+    {
+        var fixture = Path.Combine(directory, "Claude 다중 계정 합성 검증");
+        if (Directory.Exists(fixture)) Directory.Delete(fixture, true);
+        string home = Path.Combine(fixture, "home"), singleHome = Path.Combine(fixture, "single-home");
+        foreach (var folder in new[] { Path.Combine(home, ".claude"), Path.Combine(home, ".claude-sky"), Path.Combine(singleHome, ".claude") })
+            Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(home, ".claude", ".credentials.json"), "{\"claudeAiOauth\":{\"accessToken\":\"synthetic-team-token\"}}");
+        File.WriteAllText(Path.Combine(home, ".claude-sky", ".credentials.json"), "{\"claudeAiOauth\":{\"accessToken\":\"synthetic-personal-token\"}}");
+        File.WriteAllText(Path.Combine(singleHome, ".claude", ".credentials.json"), "{\"claudeAiOauth\":{\"accessToken\":\"synthetic-team-token\"}}");
+        WriteAccount(Path.Combine(home, ".claude.json"), "Synth Team", "Team Tester", "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-0000000000a1");
+        WriteAccount(Path.Combine(home, ".claude-sky", ".claude.json"), "synthetic.user@example.invalid's Organization", "Sky",
+            "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-0000000000a2");
+        using var http = new HttpClient(new AccountHandler());
+        Func<string, CancellationToken, Task> noRenewal = (_, _) => Task.CompletedTask;
+
+        // One logged-in folder: identical single Claude panel.
+        var (single, singleSet) = ClaudeAccounts.CreateSources(ClaudeAccounts.Discover(singleHome, null), () => null, http, noRenewal);
+        using (var codex = new UsageSource(false, http))
+        using (var form = new MonitorForm(codex, single[0], false, new MonitorSettings { ClaudeAccounts = new() { ["team"] = false } }))
+        {
+            form.CreateTray();
+            assert(singleSet is null && single.Length == 1 && single[0].AccountLabel is null && single[0].DisplayName == "Claude" && single[0].Enabled,
+                "Claude 계정 폴더가 하나면 계정 표시 없이 기존 Claude 한 칸·ClaudeEnabled 사용");
+            assert(form.DesignSize == new Size(1030, 50) && form.TrayServiceTexts.SequenceEqual(new[] { "Codex 활성화", "Claude 활성화" }),
+                "단일 계정의 창 크기와 트레이 활성화 항목은 기존과 동일");
+        }
+        foreach (var source in single) source.Dispose();
+
+        var accounts = ClaudeAccounts.Discover(home, null);
+        var (claudes, set) = ClaudeAccounts.CreateSources(accounts, () => null, http, noRenewal, debounce: TimeSpan.Zero);
+        using var accountSet = set;
+        try
+        {
+            assert(claudes.Length == 2 && claudes[0].DisplayName == "Claude · Synth Team" && claudes[1].DisplayName == "Claude · Sky" &&
+                claudes.All(source => !source.DisplayName.Contains('@')), "두 계정 폴더는 조직명·표시 이름 기반 라벨로 구분하고 이메일은 표시하지 않음");
+            // Ticks run without the UI synchronization context; both accounts read their own synthetic login.
+            Task.Run(() => Task.WhenAll(claudes.Select(source => source.TickAsync(true)))).GetAwaiter().GetResult();
+            assert(claudes.All(source => !source.Failed && source.Data is not null) && claudes[0].Data!.FiveHour!.Remaining == 65 &&
+                claudes[1].Data!.FiveHour!.Remaining == 88, "두 계정이 각자의 인증으로 별도 사용량 조회");
+            var settings = new MonitorSettings();
+            using var codex = new UsageSource(false, http);
+            using var form = new MonitorForm(codex, claudes[0], false, settings, additionalClaude: claudes.Skip(1).ToArray());
+            form.Opacity = 0;
+            form.Show();
+            Application.DoEvents();
+            void Capture(string name)
+            {
+                form.ClientSize = form.DesignSize;
+                using var image = new Bitmap(form.ClientSize.Width, form.ClientSize.Height);
+                form.DrawToBitmap(image, new Rectangle(Point.Empty, form.ClientSize));
+                image.Save(Path.Combine(directory, name));
+            }
+            assert(form.DesignSize == new Size(500 * 3 + 30, 50), "두 Claude 계정 가로 배치: 서비스 칸 너비 합만큼 확장");
+            Capture("Claude 2계정 가로.png");
+            form.ToggleLayout();
+            assert(form.DesignSize == new Size(530, 50 * 3), "두 Claude 계정 세로 배치: 칸 수만큼 줄 높이 확장");
+            Capture("Claude 2계정 세로.png");
+            form.ToggleLayout();
+            form.CreateTray();
+            assert(form.TrayServiceTexts.SequenceEqual(new[] { "Codex 활성화", "Claude · Synth Team 활성화", "Claude · Sky 활성화" }),
+                "트레이에 계정별 Claude 활성화 항목 표시");
+
+            using var dialog = new ConnectionForm(new[] { codex }.Concat(claudes), form.SetServiceEnabled) { Opacity = 0 };
+            dialog.Show();
+            Application.DoEvents();
+            var checks = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().ToArray();
+            assert(checks.Select(check => check.Text).SequenceEqual(new[] { "Codex", "Claude · Synth Team", "Claude · Sky" }), "정보 창에 계정별 Claude 행 표시");
+            checks[2].Checked = false;
+            assert(claudes[0].Enabled && !claudes[1].Enabled && claudes[0].Data is not null && form.DesignSize == new Size(1030, 50),
+                "정보 창에서 한 계정만 끄면 그 칸만 사라지고 다른 계정 표시 유지");
+            assert(settings.ClaudeEnabled && settings.ClaudeAccounts?["personal"] == false && !settings.ClaudeAccounts.ContainsKey("team"),
+                "계정 활성화는 폴더 키로 저장하고 기존 ClaudeEnabled는 변경하지 않음");
+            string settingsFile = Path.Combine(fixture, "settings.json");
+            settings.Save(settingsFile);
+            var restored = MonitorSettings.Load(settingsFile);
+            assert(restored.IsClaudeAccountEnabled("team") && !restored.IsClaudeAccountEnabled("personal"), "계정별 활성화 설정 저장·복원");
+            using (var otherCodex = new UsageSource(false, http))
+            using (var reopened = new MonitorForm(otherCodex, claudes[0], false, restored, additionalClaude: claudes.Skip(1).ToArray()))
+                assert(claudes[0].Enabled && !claudes[1].Enabled && reopened.DesignSize == new Size(1030, 50), "복원한 설정으로 꺼진 계정 칸 없이 시작");
+            form.ClickTrayService(2);
+            assert(claudes[1].Enabled && settings.ClaudeAccounts!["personal"], "트레이 항목으로 해당 계정만 다시 켜기");
+            form.ClickTrayService(1);
+            assert(!claudes[0].Enabled && claudes[1].Enabled && form.DesignSize == new Size(1030, 50), "트레이 항목으로 다른 계정만 끄기");
+            form.ClickTrayService(1);
+            File.WriteAllText(settingsFile, "{\"ClaudeEnabled\":false,\"CodexEnabled\":true}");
+            restored = MonitorSettings.Load(settingsFile);
+            assert(restored.ClaudeAccounts is null && !restored.IsClaudeAccountEnabled("team") && !restored.IsClaudeAccountEnabled("personal"),
+                "계정별 설정이 없는 기존 설정 파일은 ClaudeEnabled를 기본값으로 사용");
+
+            // Logging another account into the team folder updates the label everywhere without a restart.
+            WriteAccount(Path.Combine(home, ".claude.json"), "Renamed Org", "Other", "00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-0000000000a3");
+            assert(SpinWait.SpinUntil(() => set!.Dirty, 5000), "계정 설정 파일 변경 감지");
+            var refresh = set!.RefreshIfDirtyAsync();
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!refresh.IsCompleted && waited.ElapsedMilliseconds < 5000) Application.DoEvents();
+            Application.DoEvents();
+            assert(claudes[0].DisplayName == "Claude · Renamed Org" && form.TrayServiceTexts[1] == "Claude · Renamed Org 활성화" &&
+                checks[1].Text == "Claude · Renamed Org", "계정 변경 후 패널·트레이·정보 창 라벨 갱신");
+            Capture("Claude 2계정 라벨 갱신.png");
+            dialog.Close();
+        }
+        finally { foreach (var source in claudes) source.Dispose(); }
+    }
 }

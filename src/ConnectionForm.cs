@@ -114,7 +114,8 @@ internal sealed class ConnectionForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
 
         layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 4, RowCount = this.sources.Length + 4 };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 115));
+        // Account rows ("Claude · <account>") need a wider first column than plain service names.
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, this.sources.Any(source => source.AccountLabel is not null || source.AccountKey is not null) ? 160 : 115));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 46));
@@ -130,7 +131,14 @@ internal sealed class ConnectionForm : Form
         {
             int selected = index;
             var source = this.sources[index];
-            toggles[index] = new CheckBox { Text = source.Name, AutoSize = true, Checked = source.Enabled, Anchor = AnchorStyles.Left };
+            toggles[index] = new CheckBox { Text = source.DisplayName, AutoSize = true, Checked = source.Enabled, Anchor = AnchorStyles.Left };
+            if (source.AccountKey is not null)
+            {
+                // Account names vary in length; keep them inside the column with an ellipsis.
+                toggles[index].AutoSize = false;
+                toggles[index].AutoEllipsis = true;
+                toggles[index].Dock = DockStyle.Fill;
+            }
             toggles[index].CheckedChanged += (_, _) =>
             {
                 if (updating) return;
@@ -140,7 +148,7 @@ internal sealed class ConnectionForm : Form
             statuses[index] = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(0, 0, 6, 0) };
             connectButtons[index] = new ConnectButton { Text = "브라우저 로그인", Dock = DockStyle.Fill, Margin = new Padding(0, 12, 0, 12), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 45, 45), UseVisualStyleBackColor = false };
             connectButtons[index].Click += async (_, _) => await ConnectAsync(source);
-            refreshButtons[index] = new RefreshButton { AccessibleName = source.Name + " 새로고침", AccessibleDescription = "연결 새로고침", Dock = DockStyle.Fill, Margin = new Padding(6, 12, 0, 12), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 45, 45), UseVisualStyleBackColor = false };
+            refreshButtons[index] = new RefreshButton { AccessibleName = source.DisplayName + " 새로고침", AccessibleDescription = "연결 새로고침", Dock = DockStyle.Fill, Margin = new Padding(6, 12, 0, 12), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(45, 45, 45), UseVisualStyleBackColor = false };
             refreshButtons[index].Click += async (_, _) => await source.RefreshAsync();
             connectButtons[index].FlatAppearance.BorderColor = refreshButtons[index].FlatAppearance.BorderColor = Color.FromArgb(80, 80, 80);
             layout.Controls.Add(toggles[index], 0, index + 1);
@@ -189,6 +197,8 @@ internal sealed class ConnectionForm : Form
         {
             var source = sources[index];
             toggles[index].Checked = source.Enabled;
+            toggles[index].Text = source.DisplayName;
+            refreshButtons[index].AccessibleName = source.DisplayName + " 새로고침";
             connectButtons[index].Enabled = loginCancellation is null && source.Enabled && !source.Refreshing;
             refreshButtons[index].Enabled = loginCancellation is null && source.Enabled && !source.Refreshing;
             statuses[index].Text = (source.Gemini ? "실험 · " : "") + (source.Refreshing ? "로그인·사용량 확인 중…" : source.Status);

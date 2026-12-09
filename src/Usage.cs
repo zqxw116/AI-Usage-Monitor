@@ -174,6 +174,18 @@ internal sealed class UsageSource : IDisposable
     public bool Claude => Kind == ServiceKind.Claude;
     public bool Gemini => Kind == ServiceKind.Gemini;
     public string Name => Kind.ToString();
+    /// <summary>Set only when several Claude accounts are shown; null keeps the single-account look.</summary>
+    public string? AccountLabel { get; private set; }
+    /// <summary>Folder-based settings key of a Claude account in multi-account mode.</summary>
+    public string? AccountKey { get; init; }
+    public string DisplayName => AccountLabel is null ? Name : Name + " · " + AccountLabel;
+    internal Func<Task>? AccountRefresh { get; set; }
+    internal void SetAccountLabel(string? label)
+    {
+        if (AccountLabel == label) return;
+        AccountLabel = label;
+        if (!lifetime.IsCancellationRequested) Changed?.Invoke();
+    }
     public string? Detail { get; private set; }
     public bool Enabled { get; private set; } = true;
     public bool Connecting { get; private set; }
@@ -606,6 +618,7 @@ internal sealed class UsageSource : IDisposable
 
     public async Task TickAsync(bool force = false)
     {
+        if (AccountRefresh is { } refreshAccounts && !lifetime.IsCancellationRequested) await refreshAccounts();
         if (!Enabled || Connecting || fetching || lifetime.IsCancellationRequested) return;
         if (DateTimeOffset.UtcNow < rateLimitedUntil)
         {

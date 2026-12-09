@@ -29,6 +29,17 @@ internal sealed class MonitorSettings
         else if (kind == ServiceKind.Claude) ClaudeEnabled = enabled;
         else GeminiEnabled = enabled;
     }
+    /// <summary>Per-folder Claude account toggles used only when several accounts are shown. A missing key follows ClaudeEnabled.</summary>
+    public Dictionary<string, bool>? ClaudeAccounts { get; set; }
+    internal bool IsClaudeAccountEnabled(string key) => ClaudeAccounts?.TryGetValue(key, out bool enabled) == true ? enabled : ClaudeEnabled;
+    internal bool? ClaudeAccountSetting(string key) => ClaudeAccounts?.TryGetValue(key, out bool enabled) == true ? enabled : null;
+    internal void SetClaudeAccountEnabled(string key, bool? enabled)
+    {
+        if (enabled is { } value) (ClaudeAccounts ??= new())[key] = value;
+        else ClaudeAccounts?.Remove(key);
+    }
+    internal bool IsEnabled(UsageSource source) =>
+        source.Claude && source.AccountKey is { } key ? IsClaudeAccountEnabled(key) : IsEnabled(source.Kind);
     internal static string FilePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIUsageMonitor", "settings.json");
 
     internal static MonitorSettings Load(string? path = null)

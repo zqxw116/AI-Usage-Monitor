@@ -11,17 +11,26 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
         using var codex = new UsageSource(false);
-        using var claude = new UsageSource(true);
-        using var gemini = new UsageSource(ServiceKind.Gemini);
         if (args.Length == 2 && args[0] == "--verify")
         {
-            Verify(args[1], codex, claude);
+            // Verification keeps the single default Claude folder (CLAUDE_CONFIG_DIR or ~/.claude), as before.
+            using var verifyClaude = new UsageSource(true);
+            using var verifyGemini = new UsageSource(ServiceKind.Gemini);
+            Verify(args[1], codex, verifyClaude);
             return;
         }
+        // One Claude source per logged-in Claude Code folder (~/.claude, ~/.claude-sky, CLAUDE_CONFIG_DIR).
+        var (claudes, accountSet) = ClaudeAccounts.CreateSources(ClaudeAccounts.Discover(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")));
+        using var accounts = accountSet;
+        using var claudeSources = new SourceGroup(claudes);
+        var claude = claudes[0];
+        using var gemini = new UsageSource(ServiceKind.Gemini);
         string mutexName = args.Length == 2 && args[0] == "--watch-test" ? "Local\\HaneulAiUsageMonitorVerification" : "Local\\HaneulAiUsageMonitor";
         using var instance = new Mutex(true, mutexName, out bool first);
         if (!first) return;
-        using var form = new MonitorForm(codex, claude, settings: args.Length == 2 && args[0] == "--watch-test" ? new MonitorSettings() : null, gemini: gemini);
+        using var form = new MonitorForm(codex, claude, settings: args.Length == 2 && args[0] == "--watch-test" ? new MonitorSettings() : null, gemini: gemini,
+            additionalClaude: claudes.Skip(1).ToArray());
         if (args.Length == 2 && args[0] == "--watch-test")
         {
             form.Opacity = 0;
@@ -58,6 +67,11 @@ internal static class Program
             form.FormClosed += (_, _) => checkTimer.Dispose();
         }
         Application.Run(form);
+    }
+
+    private sealed class SourceGroup(UsageSource[] sources) : IDisposable
+    {
+        public void Dispose() { foreach (var source in sources) source.Dispose(); }
     }
 
     private static void Verify(string directory, UsageSource codex, UsageSource claude)
@@ -134,6 +148,7 @@ internal static class Program
         // No synchronization context here; wait for read-only live verification, then render on this STA thread.
         Task.WhenAll(codex.TickAsync(true), claude.TickAsync(true)).GetAwaiter().GetResult();
         ServiceConnectionChecks.RunVisual(directory, Assert);
+        ServiceConnectionChecks.RunClaudeAccounts(directory, Assert);
         using (var unusedCodex = new UsageSource(false))
         using (var single = new MonitorForm(unusedCodex, claude, false, new MonitorSettings { CodexEnabled = false }))
         using (var screenshot = new Bitmap(single.Width, single.Height))
