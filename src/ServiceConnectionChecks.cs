@@ -253,6 +253,20 @@ internal static class ServiceConnectionChecks
                 claudes[1].Data!.FiveHour!.Remaining == 88, "두 계정이 각자의 인증으로 별도 사용량 조회");
             assert(claudes[0].Data!.ScopedWeekly.Count == 0 && claudes[1].Data!.ScopedWeekly is [{ Label: "Fable" } fable] && Math.Abs(fable.Quota.Remaining - 95.1) < 1e-9,
                 "모델별 주간 한도(Fable)는 제공한 계정에만 저장");
+            // Real path: claude-dashboard's status-line cache (no `limits`) is newer than the API data and replaces the snapshot.
+            string dashboard = Path.Combine(home, ".cache", "claude-dashboard");
+            Directory.CreateDirectory(dashboard);
+            claudes[1].DashboardHome = home;
+            Task.Run(() => claudes[1].TickAsync(true)).GetAwaiter().GetResult();
+            string cacheId = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("synthetic-personal-token")))[..16].ToLowerInvariant();
+            File.WriteAllText(Path.Combine(dashboard, "cache-" + cacheId + ".json"),
+                "{\"data\":{\"five_hour\":{\"utilization\":20,\"resets_at\":\"" + DateTimeOffset.UtcNow.AddHours(2).ToString("O") +
+                "\"},\"seven_day\":{\"utilization\":30,\"resets_at\":\"" + DateTimeOffset.UtcNow.AddDays(3).ToString("O") +
+                "\"},\"seven_day_fable\":{\"utilization\":7,\"resets_at\":\"" + DateTimeOffset.UtcNow.AddDays(3).ToString("O") +
+                "\"}},\"timestamp\":" + DateTimeOffset.UtcNow.AddSeconds(1).ToUnixTimeMilliseconds() + "}");
+            Task.Run(() => claudes[1].TickAsync(false)).GetAwaiter().GetResult();
+            assert(claudes[1].Data!.FiveHour!.Remaining == 80 && claudes[1].Data!.ScopedWeekly is [{ Label: "Fable" }],
+                "claude-dashboard 캐시로 갱신돼도 모델별 주간 한도(Fable) 줄 유지");
             var settings = new MonitorSettings();
             using var codex = new UsageSource(false, http);
             using var form = new MonitorForm(codex, claudes[0], false, settings, additionalClaude: claudes.Skip(1).ToArray());

@@ -179,6 +179,8 @@ internal sealed class UsageSource : IDisposable
     private readonly Func<string, CancellationToken, Task> renewClaude;
     private readonly List<FileSystemWatcher> watchers = new();
     private readonly string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    /// <summary>Profile folder holding <c>.cache/claude-dashboard</c>; settable so checks never touch the real cache.</summary>
+    internal string DashboardHome { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private readonly string codexHome;
     private readonly string claudeHome;
     private readonly CancellationTokenSource lifetime = new();
@@ -522,7 +524,7 @@ internal sealed class UsageSource : IDisposable
     private async Task ReadClaudeBearerAsync(string token, string status, string? planLabel = null, string? organization = null)
     {
         SetIdentity(token + (organization is null ? "" : ":" + organization));
-        claudeCache = status.EndsWith("Code") ? Path.Combine(home, ".cache", "claude-dashboard", "cache-" + identity![..16].ToLowerInvariant() + ".json") : null;
+        claudeCache = status.EndsWith("Code") ? Path.Combine(DashboardHome, ".cache", "claude-dashboard", "cache-" + identity![..16].ToLowerInvariant() + ".json") : null;
         ReadClaudeCache();
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -633,7 +635,9 @@ internal sealed class UsageSource : IDisposable
             if (date > now.AddSeconds(5) || date < now.AddMinutes(-2) || (Data is not null && date <= Data.Retrieved)) return;
             var snapshot = UsageParser.Parse(UsageParser.Property(json.RootElement, "data"), true, date);
             if (snapshot.FiveHour is null && snapshot.Weekly is null) return;
-            Data = snapshot with { PlanLabel = snapshot.PlanLabel ?? Data?.PlanLabel };
+            // The claude-dashboard cache has no `limits` array; keep the model-scoped weekly lines from the last API response.
+            bool hasLimits = UsageParser.Property(UsageParser.Property(json.RootElement, "data"), "limits").ValueKind == JsonValueKind.Array;
+            Data = snapshot with { PlanLabel = snapshot.PlanLabel ?? Data?.PlanLabel, Scoped = hasLimits ? snapshot.Scoped : Data?.Scoped };
             Failed = false;
             Status = "자동 갱신";
             Changed?.Invoke();
