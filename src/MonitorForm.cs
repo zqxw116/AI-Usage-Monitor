@@ -973,30 +973,24 @@ internal sealed partial class MonitorForm : Form
         bool weeklyOnly = PanelWidth(source) < ServiceWidth;
         if (!weeklyOnly)
             DrawQuota(g, source.Data?.FiveHour, x + 79, y, source.Data?.PrimaryLabel ?? (source.Gemini ? "모델1" : "5시간"), source.Kind, outdated, 200, pro);
-        DrawQuota(g, source.Data?.Weekly, x + (weeklyOnly ? 79 : 289), y,
-            source.Data?.SecondaryLabel ?? (source.Gemini ? "모델2" : "주간"),
-            source.Kind, outdated, 200, pro);
-        if (source.Claude && source.Data is { } scopedData && scopedData.ScopedWeekly.Count > 0)
-            DrawScopedWeekly(g, scopedData.ScopedWeekly, x + (weeklyOnly ? 79 : 289), y, source.Kind, pro);
+        string weeklyTitle = source.Data?.SecondaryLabel ?? (source.Gemini ? "모델2" : "주간");
+        if (source.Claude && source.Data is { ScopedWeekly.Count: > 0 } scopedData)
+            DrawScopedWeekly(g, scopedData.Weekly, weeklyTitle, scopedData.ScopedWeekly[0], x + (weeklyOnly ? 79 : 289), y, source.Kind, outdated, pro);
+        else
+            DrawQuota(g, source.Data?.Weekly, x + (weeklyOnly ? 79 : 289), y, weeklyTitle, source.Kind, outdated, 200, pro);
     }
 
-    /// <summary>Model-scoped weekly limits (e.g. Fable) as one small line under the weekly bar; drawn only when present.</summary>
-    private void DrawScopedWeekly(Graphics g, IReadOnlyList<ScopedQuota> scoped, int x, int y, ServiceKind kind, bool pro, int width = 200)
+    /// <summary>Model-scoped weekly limit (e.g. Fable) present: the weekly gauge becomes two stacked compact bars, all models on top.</summary>
+    private void DrawScopedWeekly(Graphics g, Quota? weekly, string title, ScopedQuota scoped, int x, int y, ServiceKind kind, bool outdated, bool pro, int width = 200)
     {
-        var area = new RectangleF(x, y + 40, width, 8);
-        if (!g.IsVisible(area)) return;
-        var first = scoped[0].Quota;
-        bool valid = !first.Expired;
-        string text = string.Join("  ", scoped.Select(item => item.Quota.Expired ? item.Label + " 주간 확인 중"
-            : $"{item.Label} 주간 {item.Quota.Remaining:0.#}% 남음" + (Countdown(item.Quota.Reset) is { Length: > 0 } c ? " · " + c : "")));
-        var color = valid ? RemainingColor(pro ? 100 : first.Remaining, kind) : Muted;
-        var state = g.Save();
-        float measured = g.MeasureString(text, accountFont).Width + 2;
-        g.TranslateTransform(x, y + 40);
-        g.ScaleTransform(Math.Min(1, width / measured), 1);
-        DrawText(g, text, accountFont, color, new RectangleF(0, 0, measured, 8));
-        g.Restore(state);
+        DrawQuota(g, weekly, x, y + 2, title, kind, outdated, width, pro, compact: true);
+        DrawQuota(g, scoped.Quota, x, y + 24, scoped.Label, kind, outdated, width, pro, compact: true);
     }
+
+    // Compact gauge: 15px text line over a 6px bar (y+15..y+21), so two fit in one 50px row.
+    private readonly Font compactLabelFont = new("맑은 고딕", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font compactValueFont = new("맑은 고딕", 11f, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font compactTimeFont = new("맑은 고딕", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
 
     internal static Color RemainingColor(double remaining, bool isClaude)
     {
@@ -1034,26 +1028,31 @@ internal sealed partial class MonitorForm : Form
         return brush;
     }
 
-    private void DrawQuota(Graphics g, Quota? quota, int x, int y, string title, ServiceKind kind, bool outdated, int width = 200, bool pro = false)
+    private void DrawQuota(Graphics g, Quota? quota, int x, int y, string title, ServiceKind kind, bool outdated, int width = 200, bool pro = false, bool compact = false)
     {
         bool valid = quota is not null && !quota.Expired;
-        DrawText(g, title, labelFont, pro ? Color.FromArgb(238, 197, 255) : LabelColor, new RectangleF(x, y + 7, 36, 19));
+        // Normal: text y+7..26, bar y+31..40 (7px fill). Compact: text y..15, bar y+15..21 (4px fill).
+        int textY = compact ? 0 : 7, textH = compact ? 15 : 19, barY = compact ? 15 : 31, fillH = compact ? 4 : 7;
+        var label = compact ? compactLabelFont : labelFont;
+        var valueF = compact ? compactValueFont : valueFont;
+        var timeF = compact ? compactTimeFont : timeFont;
+        DrawText(g, title, label, pro ? Color.FromArgb(238, 197, 255) : LabelColor, new RectangleF(x, y + textY, 36, textH));
         var remaining = valid ? $"{quota!.Remaining:0.#}% 남음" : quota?.Expired == true ? "확인 중" : "—";
         var color = valid ? RemainingColor(pro ? 100 : quota!.Remaining, kind) : Muted;
-        DrawText(g, remaining, valueFont, color, new RectangleF(x + 36, y + 7, 71, 19));
+        DrawText(g, remaining, valueF, color, new RectangleF(x + 36, y + textY, 71, textH));
         string countdown = Countdown(quota?.Reset);
-        if (countdown.Length > 0 && g.IsVisible(new RectangleF(x + 107, y + 7, width - 107, 19)))
+        if (countdown.Length > 0 && g.IsVisible(new RectangleF(x + 107, y + textY, width - 107, textH)))
         {
             var state = g.Save();
-            float measured = g.MeasureString(countdown, timeFont).Width + 2;
-            g.TranslateTransform(x + 107, y + 7);
+            float measured = g.MeasureString(countdown, timeF).Width + 2;
+            g.TranslateTransform(x + 107, y + textY);
             g.ScaleTransform(Math.Min(1, (width - 107) / measured), 1);
-            DrawText(g, countdown, timeFont, TimeColor, new RectangleF(0, 0, measured, 19));
+            DrawText(g, countdown, timeF, TimeColor, new RectangleF(0, 0, measured, textH));
             g.Restore(state);
         }
         using var track = new SolidBrush(Color.FromArgb(12, 16, 22));
         using var outline = new Pen(outdated ? Color.FromArgb(211, 157, 92) : Color.FromArgb(151, 166, 185));
-        g.FillRectangle(track, x, y + 31, width, 9);
+        g.FillRectangle(track, x, y + barY, width, fillH + 2);
         if (valid)
         {
             float length = (float)((width - 2) * quota!.Remaining / 100);
@@ -1061,21 +1060,21 @@ internal sealed partial class MonitorForm : Form
             {
                 double t = EffectTime + (int)kind * .41;
                 var state = g.Save();
-                g.SetClip(new RectangleF(x + 1, y + 32, length, 7), CombineMode.Intersect);
-                using Brush palette = pro ? ProFill(x + 1, y + 32, length, color) : new SolidBrush(color);
+                g.SetClip(new RectangleF(x + 1, y + barY + 1, length, fillH), CombineMode.Intersect);
+                using Brush palette = pro ? ProFill(x + 1, y + barY + 1, length, color) : new SolidBrush(color);
                 if (palette is LinearGradientBrush rainbow) rainbow.WrapMode = WrapMode.TileFlipX;
                 using var lightA = LightWave(64, pro ? .48f : .22f);
                 using var lightB = LightWave(91, pro ? .54f : .28f);
-                for (int row = 0; row < 7; row++)
+                for (int row = 0; row < fillH; row++)
                 {
-                    float v = row / 6f;
+                    float v = row / (float)(fillH - 1);
                     float bend = (float)Math.Sin(v * 3.5 + t * 1.7);
                     if (palette is LinearGradientBrush gradient)
                     {
                         gradient.ResetTransform();
                         gradient.TranslateTransform(bend * Math.Min(length * .14f, 17), 0);
                     }
-                    float line = y + 32 + row;
+                    float line = y + barY + 1 + row;
                     g.FillRectangle(palette, x + 1, line, length, 1);
                     lightA.ResetTransform();
                     lightA.TranslateTransform(x + 1 + (float)(t * 28 % 64) + bend * 13, 0);
@@ -1088,11 +1087,11 @@ internal sealed partial class MonitorForm : Form
             }
             else
             {
-                using Brush fill = pro ? ProFill(x + 1, y + 32, length, color) : new SolidBrush(color);
-                g.FillRectangle(fill, x + 1, y + 32, length, 7);
+                using Brush fill = pro ? ProFill(x + 1, y + barY + 1, length, color) : new SolidBrush(color);
+                g.FillRectangle(fill, x + 1, y + barY + 1, length, fillH);
             }
         }
-        g.DrawRectangle(outline, x + 0.5f, y + 31.5f, width - 1, 8);
+        g.DrawRectangle(outline, x + 0.5f, y + barY + 0.5f, width - 1, fillH + 1);
     }
 
     private static LinearGradientBrush LightWave(int period, float strength)
@@ -1196,6 +1195,7 @@ internal sealed partial class MonitorForm : Form
             foreach (var source in sources) source.Changed -= RefreshDisplay;
             applicationIcon.Dispose(); gptLogo.Dispose(); claudeLogo.Dispose(); geminiLogo.Dispose();
             labelFont.Dispose(); valueFont.Dispose(); timeFont.Dispose(); brandFont.Dispose(); buttonFont.Dispose(); planFont.Dispose(); accountFont.Dispose();
+            compactLabelFont.Dispose(); compactValueFont.Dispose(); compactTimeFont.Dispose();
             brandFormat.Dispose();
             ClearBrandGlyphs();
         }

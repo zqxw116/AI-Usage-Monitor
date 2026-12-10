@@ -285,6 +285,17 @@ internal static class ServiceConnectionChecks
             form.ToggleLayout();
             assert(form.DesignSize == new Size(530, 50 * 3), "두 Claude 계정 세로 배치: 칸 수만큼 줄 높이 확장");
             Capture("Claude 2계정 세로.png");
+            using (var image = new Bitmap(form.ClientSize.Width, form.ClientSize.Height))
+            {
+                form.DrawToBitmap(image, new Rectangle(Point.Empty, form.ClientSize));
+                // Weekly column outline rows: count outline-colored pixels on a row of the right half of the panel.
+                // (DrawToBitmap renders the half-pixel outline as two blended rows.)
+                int Outline(int row) => Enumerable.Range(290, 190).Count(px => image.GetPixel(px, row) is { R: 87, G: 96, B: 110 } or { R: 82, G: 91, B: 104 });
+                assert(Outline(50 + 31) > 150 && Outline(50 + 40) > 150 && Outline(50 + 17) < 20,
+                    "Fable 없는 계정의 주간 게이지는 기존 위치(한 막대) 그대로");
+                assert(new[] { 17, 23, 39, 45 }.All(row => Outline(100 + row) > 150) && Outline(100 + 31) < 20 && Outline(100 + 47) < 20,
+                    "Fable 있는 계정은 주간·Fable 두 막대가 마지막 줄 안에 잘림 없이 위아래로 표시");
+            }
             form.ToggleLayout();
             form.CreateTray();
             assert(form.TrayServiceTexts.SequenceEqual(new[] { "Codex 활성화", "Claude · Synth Team 활성화", "Claude · Sky 활성화" }),
