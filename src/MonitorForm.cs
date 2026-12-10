@@ -983,14 +983,21 @@ internal sealed partial class MonitorForm : Form
     /// <summary>Model-scoped weekly limit (e.g. Fable) present: the weekly gauge becomes two stacked compact bars, all models on top.</summary>
     private void DrawScopedWeekly(Graphics g, Quota? weekly, string title, ScopedQuota scoped, int x, int y, ServiceKind kind, bool outdated, bool pro, int width = 200)
     {
-        DrawQuota(g, weekly, x, y + 2, title, kind, outdated, width, pro, compact: true);
-        DrawQuota(g, scoped.Quota, x, y + 24, scoped.Label, kind, outdated, width, pro, compact: true);
+        DrawQuota(g, weekly, x, y + 4, title, kind, outdated, width, pro, compact: true);
+        DrawQuota(g, scoped.Quota, x, y + 25, scoped.Label, kind, outdated, width, pro, compact: true, crimson: true);
     }
 
     // Compact gauge: 15px text line over a 6px bar (y+15..y+21), so two fit in one 50px row.
-    private readonly Font compactLabelFont = new("맑은 고딕", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font compactValueFont = new("맑은 고딕", 11f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font compactTimeFont = new("맑은 고딕", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+    // Fonts are 0.5px smaller than the first cut so the top line keeps a gap from the cell border.
+    private readonly Font compactLabelFont = new("맑은 고딕", 10f, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font compactValueFont = new("맑은 고딕", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font compactTimeFont = new("맑은 고딕", 10f, FontStyle.Regular, GraphicsUnit.Pixel);
+
+    // Fable bar fill: blend the band toward crimson (text stays untouched). The <=20% warning band is left
+    // as-is, so its bright pink-red stays distinguishable from the darker crimson-tinted normal bands.
+    private static readonly Color Crimson = Color.FromArgb(200, 24, 60);
+    internal static Color CrimsonTint(Color c, float amount = .55f) => Color.FromArgb(
+        (int)(c.R + (Crimson.R - c.R) * amount), (int)(c.G + (Crimson.G - c.G) * amount), (int)(c.B + (Crimson.B - c.B) * amount));
 
     internal static Color RemainingColor(double remaining, bool isClaude)
     {
@@ -1017,18 +1024,19 @@ internal sealed partial class MonitorForm : Form
     internal static bool UsesPremiumPalette(ServiceKind kind, Snapshot? data) => data is not null &&
         (kind == ServiceKind.Codex ? data.CodexPro : kind == ServiceKind.Claude && data.PlanLabel is "Max" or "Max 5x" or "Max 20x");
 
-    private static Brush ProFill(float x, float y, float length, Color band)
+    private static Brush ProFill(float x, float y, float length, Color band, bool crimson = false)
     {
+        Color Tint(Color c) => crimson ? CrimsonTint(c) : c;
         var brush = new LinearGradientBrush(new RectangleF(x, y, Math.Max(1, length), 7), band, band, 0f);
         brush.InterpolationColors = new ColorBlend {
             Positions = [0, .22f, .48f, .73f, 1],
-            Colors = [band, Color.FromArgb(55, 225, 232), Color.FromArgb(108, 135, 255),
-                    Color.FromArgb(207, 111, 255), Color.FromArgb(255, 131, 177)]
+            Colors = [band, Tint(Color.FromArgb(55, 225, 232)), Tint(Color.FromArgb(108, 135, 255)),
+                    Tint(Color.FromArgb(207, 111, 255)), Tint(Color.FromArgb(255, 131, 177))]
         };
         return brush;
     }
 
-    private void DrawQuota(Graphics g, Quota? quota, int x, int y, string title, ServiceKind kind, bool outdated, int width = 200, bool pro = false, bool compact = false)
+    private void DrawQuota(Graphics g, Quota? quota, int x, int y, string title, ServiceKind kind, bool outdated, int width = 200, bool pro = false, bool compact = false, bool crimson = false)
     {
         bool valid = quota is not null && !quota.Expired;
         // Normal: text y+7..26, bar y+31..40 (7px fill). Compact: text y..15, bar y+15..21 (4px fill).
@@ -1040,6 +1048,7 @@ internal sealed partial class MonitorForm : Form
         var remaining = valid ? $"{quota!.Remaining:0.#}% 남음" : quota?.Expired == true ? "확인 중" : "—";
         var color = valid ? RemainingColor(pro ? 100 : quota!.Remaining, kind) : Muted;
         DrawText(g, remaining, valueF, color, new RectangleF(x + 36, y + textY, 71, textH));
+        var band = crimson && valid && (pro || quota!.Remaining > 20) ? CrimsonTint(color) : color;
         string countdown = Countdown(quota?.Reset);
         if (countdown.Length > 0 && g.IsVisible(new RectangleF(x + 107, y + textY, width - 107, textH)))
         {
@@ -1061,7 +1070,7 @@ internal sealed partial class MonitorForm : Form
                 double t = EffectTime + (int)kind * .41;
                 var state = g.Save();
                 g.SetClip(new RectangleF(x + 1, y + barY + 1, length, fillH), CombineMode.Intersect);
-                using Brush palette = pro ? ProFill(x + 1, y + barY + 1, length, color) : new SolidBrush(color);
+                using Brush palette = pro ? ProFill(x + 1, y + barY + 1, length, band, crimson) : new SolidBrush(band);
                 if (palette is LinearGradientBrush rainbow) rainbow.WrapMode = WrapMode.TileFlipX;
                 using var lightA = LightWave(64, pro ? .48f : .22f);
                 using var lightB = LightWave(91, pro ? .54f : .28f);
@@ -1087,7 +1096,7 @@ internal sealed partial class MonitorForm : Form
             }
             else
             {
-                using Brush fill = pro ? ProFill(x + 1, y + barY + 1, length, color) : new SolidBrush(color);
+                using Brush fill = pro ? ProFill(x + 1, y + barY + 1, length, band, crimson) : new SolidBrush(band);
                 g.FillRectangle(fill, x + 1, y + barY + 1, length, fillH);
             }
         }

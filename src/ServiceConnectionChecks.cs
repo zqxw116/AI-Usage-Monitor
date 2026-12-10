@@ -293,7 +293,7 @@ internal static class ServiceConnectionChecks
                 int Outline(int row) => Enumerable.Range(290, 190).Count(px => image.GetPixel(px, row) is { R: 87, G: 96, B: 110 } or { R: 82, G: 91, B: 104 });
                 assert(Outline(50 + 31) > 150 && Outline(50 + 40) > 150 && Outline(50 + 17) < 20,
                     "Fable 없는 계정의 주간 게이지는 기존 위치(한 막대) 그대로");
-                assert(new[] { 17, 23, 39, 45 }.All(row => Outline(100 + row) > 150) && Outline(100 + 31) < 20 && Outline(100 + 47) < 20,
+                assert(new[] { 19, 25, 40, 46 }.All(row => Outline(100 + row) > 150) && Outline(100 + 32) < 20 && Outline(100 + 48) < 20 && Outline(100 + 17) < 20,
                     "Fable 있는 계정은 주간·Fable 두 막대가 마지막 줄 안에 잘림 없이 위아래로 표시");
             }
             form.ToggleLayout();
