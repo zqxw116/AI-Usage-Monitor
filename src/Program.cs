@@ -91,6 +91,21 @@ internal static class Program
             Assert(result.FiveHour?.Remaining == 9, "Claude 사용률을 남은 비율로 변환");
             Assert(result.Weekly is null, "미제공 한도를 100%로 오표시하지 않음");
         }
+        using (var json = JsonDocument.Parse("{\"five_hour\":{\"utilization\":10,\"resets_at\":null},\"seven_day\":{\"utilization\":20,\"resets_at\":null},\"seven_day_opus\":null,\"seven_day_sonnet\":null,\"limits\":[{\"kind\":\"session\",\"percent\":10},{\"kind\":\"weekly_all\",\"percent\":20}]}"))
+            Assert(UsageParser.Parse(json.RootElement, true, DateTimeOffset.UtcNow).ScopedWeekly.Count == 0, "모델별 주간 한도가 없는 응답(Team)은 추가 줄 없음");
+        using (var json = JsonDocument.Parse("{\"five_hour\":{\"utilization\":10,\"resets_at\":null},\"seven_day\":{\"utilization\":20,\"resets_at\":null},\"limits\":[{\"kind\":\"weekly_scoped\",\"group\":\"weekly\",\"percent\":5,\"percent_precise\":4.9,\"severity\":\"normal\",\"resets_at\":\"2026-12-15T05:59:59Z\",\"scope\":{\"model\":{\"id\":null,\"display_name\":\"Fable\"},\"surface\":null},\"is_active\":false}]}"))
+        {
+            var scoped = UsageParser.Parse(json.RootElement, true, DateTimeOffset.UtcNow).ScopedWeekly;
+            Assert(scoped.Count == 1 && scoped[0].Label == "Fable" && Math.Abs(scoped[0].Quota.Used - 4.9) < 1e-9 &&
+                scoped[0].Quota.Reset == DateTimeOffset.Parse("2026-12-15T05:59:59Z"), "limits의 모델별 주간 한도(Fable)를 정밀 사용률·리셋 시각으로 읽음");
+        }
+        using (var json = JsonDocument.Parse("{\"limits\":[{\"kind\":\"weekly_scoped\",\"percent\":7,\"scope\":{\"model\":{\"display_name\":\"Fable\"}}},{\"kind\":\"weekly_scoped\",\"percent\":5,\"scope\":null},{\"kind\":\"weekly_scoped\",\"percent\":\"x\",\"scope\":{\"model\":{\"display_name\":\"Bad\"}}},3,null]}"))
+        {
+            var scoped = UsageParser.Parse(json.RootElement, true, DateTimeOffset.UtcNow).ScopedWeekly;
+            Assert(scoped.Count == 1 && scoped[0].Quota.Used == 7 && scoped[0].Quota.Reset is null, "percent_precise 없으면 percent 사용·이상 항목은 건너뜀");
+        }
+        using (var json = JsonDocument.Parse("{\"limits\":{\"kind\":\"weekly_scoped\"}}"))
+            Assert(UsageParser.Parse(json.RootElement, true, DateTimeOffset.UtcNow).ScopedWeekly.Count == 0, "limits가 배열이 아니어도 예외 없이 빈 목록");
         using (var json = JsonDocument.Parse("{\"rate_limit\":{\"primary_window\":{\"used_percent\":31,\"reset_at\":1792300435,\"limit_window_seconds\":604800},\"secondary_window\":{\"used_percent\":1,\"reset_at\":1791790491,\"limit_window_seconds\":18000}}}"))
         {
             var result = UsageParser.Parse(json.RootElement, false, DateTimeOffset.UtcNow);

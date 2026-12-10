@@ -976,6 +976,26 @@ internal sealed partial class MonitorForm : Form
         DrawQuota(g, source.Data?.Weekly, x + (weeklyOnly ? 79 : 289), y,
             source.Data?.SecondaryLabel ?? (source.Gemini ? "모델2" : "주간"),
             source.Kind, outdated, 200, pro);
+        if (source.Claude && source.Data is { } scopedData && scopedData.ScopedWeekly.Count > 0)
+            DrawScopedWeekly(g, scopedData.ScopedWeekly, x + (weeklyOnly ? 79 : 289), y, source.Kind, pro);
+    }
+
+    /// <summary>Model-scoped weekly limits (e.g. Fable) as one small line under the weekly bar; drawn only when present.</summary>
+    private void DrawScopedWeekly(Graphics g, IReadOnlyList<ScopedQuota> scoped, int x, int y, ServiceKind kind, bool pro, int width = 200)
+    {
+        var area = new RectangleF(x, y + 40, width, 8);
+        if (!g.IsVisible(area)) return;
+        var first = scoped[0].Quota;
+        bool valid = !first.Expired;
+        string text = string.Join("  ", scoped.Select(item => item.Quota.Expired ? item.Label + " 주간 확인 중"
+            : $"{item.Label} 주간 {item.Quota.Remaining:0.#}% 남음" + (Countdown(item.Quota.Reset) is { Length: > 0 } c ? " · " + c : "")));
+        var color = valid ? RemainingColor(pro ? 100 : first.Remaining, kind) : Muted;
+        var state = g.Save();
+        float measured = g.MeasureString(text, accountFont).Width + 2;
+        g.TranslateTransform(x, y + 40);
+        g.ScaleTransform(Math.Min(1, width / measured), 1);
+        DrawText(g, text, accountFont, color, new RectangleF(0, 0, measured, 8));
+        g.Restore(state);
     }
 
     internal static Color RemainingColor(double remaining, bool isClaude)

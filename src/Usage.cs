@@ -13,10 +13,17 @@ internal sealed record Quota(double Used, DateTimeOffset? Reset)
     public bool Expired => Reset is { } date && date <= DateTimeOffset.UtcNow;
 }
 
+/// <summary>Model-scoped weekly limit (e.g. Fable) from the Claude usage response's <c>limits</c> array.</summary>
+internal sealed record ScopedQuota(string Label, Quota Quota);
+
 internal enum ServiceKind { Codex, Claude, Gemini }
 
 internal sealed record Snapshot(Quota? FiveHour, Quota? Weekly, DateTimeOffset Retrieved,
-    string? PrimaryLabel = null, string? SecondaryLabel = null, bool CodexPro = false, string? PlanLabel = null);
+    string? PrimaryLabel = null, string? SecondaryLabel = null, bool CodexPro = false, string? PlanLabel = null,
+    IReadOnlyList<ScopedQuota>? Scoped = null)
+{
+    public IReadOnlyList<ScopedQuota> ScopedWeekly => Scoped ?? [];
+}
 
 internal static class UsageParser
 {
@@ -97,6 +104,27 @@ internal static class UsageParser
         return new Quota(percent, reset);
     }
 
+    /// <summary>Reads <c>limits[kind=weekly_scoped]</c> items that name a model; anything missing or malformed is skipped.</summary>
+    internal static IReadOnlyList<ScopedQuota> ClaudeScopedWeekly(JsonElement root)
+    {
+        var result = new List<ScopedQuota>();
+        var limits = Property(root, "limits");
+        if (limits.ValueKind != JsonValueKind.Array) return result;
+        foreach (var item in limits.EnumerateArray())
+        {
+            var kind = Property(item, "kind");
+            if (kind.ValueKind != JsonValueKind.String || kind.GetString() != "weekly_scoped") continue;
+            var name = Property(Property(Property(item, "scope"), "model"), "display_name");
+            string? label = name.ValueKind == JsonValueKind.String ? name.GetString()?.Trim() : null;
+            if (string.IsNullOrEmpty(label)) continue;
+            var precise = Property(item, "percent_precise");
+            var quota = ParseWindow(item, precise.ValueKind == JsonValueKind.Number ? "percent_precise" : "percent", "resets_at", false)
+                ?? ParseWindow(item, "percent", "resets_at", false);
+            if (quota is not null) result.Add(new ScopedQuota(label, quota));
+        }
+        return result;
+    }
+
     private static bool TryGetInt64Safe(this JsonElement element, out long value)
     {
         value = 0;
@@ -108,7 +136,7 @@ internal static class UsageParser
         if (claude) return new Snapshot(
             ParseWindow(Property(root, "five_hour"), "utilization", "resets_at", false),
             ParseWindow(Property(root, "seven_day"), "utilization", "resets_at", false), timestamp,
-            PlanLabel: ClaudeResponsePlan(root));
+            PlanLabel: ClaudeResponsePlan(root), Scoped: ClaudeScopedWeekly(root));
         var limits = Property(root, "rate_limit");
         Quota? five = null, week = null;
         foreach (var key in new[] { "primary_window", "secondary_window" })

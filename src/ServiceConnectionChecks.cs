@@ -197,7 +197,7 @@ internal static class ServiceConnectionChecks
             string At(double hours) => DateTimeOffset.UtcNow.AddHours(hours).ToString("o");
             string body = token == "synthetic-team-token"
                 ? "{\"five_hour\":{\"utilization\":35,\"resets_at\":\"" + At(2.5) + "\"},\"seven_day\":{\"utilization\":62,\"resets_at\":\"" + At(51) + "\"},\"subscription_type\":\"team\"}"
-                : "{\"five_hour\":{\"utilization\":12,\"resets_at\":\"" + At(4.2) + "\"},\"seven_day\":{\"utilization\":48,\"resets_at\":\"" + At(99) + "\"},\"subscription_type\":\"max\"}";
+                : "{\"five_hour\":{\"utilization\":12,\"resets_at\":\"" + At(4.2) + "\"},\"seven_day\":{\"utilization\":48,\"resets_at\":\"" + At(99) + "\"},\"subscription_type\":\"max\",\"limits\":[{\"kind\":\"weekly_scoped\",\"group\":\"weekly\",\"percent\":5,\"percent_precise\":4.9,\"resets_at\":\"" + At(115) + "\",\"scope\":{\"model\":{\"id\":null,\"display_name\":\"Fable\"},\"surface\":null},\"is_active\":false}]}";
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
         }
     }
@@ -251,6 +251,8 @@ internal static class ServiceConnectionChecks
             Task.Run(() => Task.WhenAll(claudes.Select(source => source.TickAsync(true)))).GetAwaiter().GetResult();
             assert(claudes.All(source => !source.Failed && source.Data is not null) && claudes[0].Data!.FiveHour!.Remaining == 65 &&
                 claudes[1].Data!.FiveHour!.Remaining == 88, "두 계정이 각자의 인증으로 별도 사용량 조회");
+            assert(claudes[0].Data!.ScopedWeekly.Count == 0 && claudes[1].Data!.ScopedWeekly is [{ Label: "Fable" } fable] && Math.Abs(fable.Quota.Remaining - 95.1) < 1e-9,
+                "모델별 주간 한도(Fable)는 제공한 계정에만 저장");
             var settings = new MonitorSettings();
             using var codex = new UsageSource(false, http);
             using var form = new MonitorForm(codex, claudes[0], false, settings, additionalClaude: claudes.Skip(1).ToArray());
